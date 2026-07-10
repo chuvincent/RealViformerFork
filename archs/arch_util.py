@@ -131,8 +131,15 @@ def flow_warp(x, flow, interp_mode='bilinear', padding_mode='zeros', align_corne
     assert x.size()[-2:] == flow.size()[1:3]
     _, _, h, w = x.size()
     # create mesh grid
-    grid_y, grid_x = torch.meshgrid(torch.arange(0, h).type_as(x), torch.arange(0, w).type_as(x))
-    grid = torch.stack((grid_x, grid_y), 2).float()  # W(x), H(y), 2 current position 
+    grid_y, grid_x = torch.meshgrid(
+        torch.arange(0, h, device=x.device, dtype=x.dtype),
+        torch.arange(0, w, device=x.device, dtype=x.dtype),
+        indexing='ij',
+    )
+    # Keep the sampling grid in the input dtype. MPS grid_sample requires the
+    # input and grid dtypes to match, and the old unconditional .float() made
+    # the otherwise valid float16 inference path fail.
+    grid = torch.stack((grid_x, grid_y), 2)  # W(x), H(y), 2 current position
     grid.requires_grad = False
 
     vgrid = grid + flow # for all n batches do the same  current position --> warped position
@@ -343,6 +350,21 @@ def to_3d(x):
 def to_4d(x,h,w):
     return rearrange(x, 'b (h w) c -> b c h w',h=h,w=w)
 
+
+def stable_normalize(x, dim=-1, eps=1e-12):
+    """Normalize with FP32 accumulation while preserving activation dtype."""
+    work = x.float()
+    norm = torch.sqrt(torch.sum(work * work, dim=dim, keepdim=True))
+    return (work / norm.clamp_min(eps)).to(dtype=x.dtype)
+
+
+def stable_softmax(x, dim=-1):
+    return torch.softmax(x.float(), dim=dim).to(dtype=x.dtype)
+
+
+def stable_sigmoid(x):
+    return torch.sigmoid(x.float()).to(dtype=x.dtype)
+
 class BiasFree_LayerNorm(nn.Module):
     def __init__(self, normalized_shape):
         super(BiasFree_LayerNorm, self).__init__()
@@ -356,8 +378,9 @@ class BiasFree_LayerNorm(nn.Module):
         self.normalized_shape = normalized_shape
 
     def forward(self, x):
-        sigma = x.var(-1, keepdim=True, unbiased=False)
-        return x / torch.sqrt(sigma+1e-5) * self.weight
+        work = x.float()
+        sigma = work.var(-1, keepdim=True, unbiased=False)
+        return (work / torch.sqrt(sigma + 1e-5) * self.weight.float()).to(dtype=x.dtype)
 
 class WithBias_LayerNorm(nn.Module):
     def __init__(self, normalized_shape):
@@ -373,9 +396,11 @@ class WithBias_LayerNorm(nn.Module):
         self.normalized_shape = normalized_shape
 
     def forward(self, x):
-        mu = x.mean(-1, keepdim=True)
-        sigma = x.var(-1, keepdim=True, unbiased=False)
-        return (x - mu) / torch.sqrt(sigma+1e-5) * self.weight + self.bias
+        work = x.float()
+        mu = work.mean(-1, keepdim=True)
+        sigma = work.var(-1, keepdim=True, unbiased=False)
+        output = (work - mu) / torch.sqrt(sigma + 1e-5) * self.weight.float() + self.bias.float()
+        return output.to(dtype=x.dtype)
 
 
 class LayerNorm(nn.Module):
@@ -420,11 +445,11 @@ class Attention(nn.Module):
         k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
         v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
 
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
+        q = stable_normalize(q, dim=-1)
+        k = stable_normalize(k, dim=-1)
 
         attn = (q @ k.transpose(-2, -1)) * self.temperature # c_q, c_kv (64, 32)
-        attn = attn.softmax(dim=-1)
+        attn = stable_softmax(attn, dim=-1)
 
         out = (attn @ v)
         
@@ -472,15 +497,15 @@ def cross_attention(x, ref):
     k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=1)
     v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=1)
 
-    q = torch.nn.functional.normalize(q, dim=-1)
-    k = torch.nn.functional.normalize(k, dim=-1)
+    q = stable_normalize(q, dim=-1)
+    k = stable_normalize(k, dim=-1)
 
     attn = (q @ k.transpose(-2, -1)) * 1 # self.temperature [c0, c1]
     max_, _ = torch.max(attn, dim=-1, keepdim=True)
     attn_submax = attn - max_
-    attn = attn.softmax(dim=-1)
+    attn = stable_softmax(attn, dim=-1)
     attn = attn * torch.lt(attn_submax, 0).int()
-    attn = attn.softmax(dim=-1)
+    attn = stable_softmax(attn, dim=-1)
 
     out = (attn @ v) # [c0, hw]
     
@@ -516,12 +541,12 @@ class CrossChannelAttention(nn.Module):
         k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
         v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
         
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
+        q = stable_normalize(q, dim=-1)
+        k = stable_normalize(k, dim=-1)
 
         attn = (q @ k.transpose(-2, -1)) * self.temperature
         
-        attn = attn.softmax(dim=-1)
+        attn = stable_softmax(attn, dim=-1)
         out = (attn @ v)
 
         out = rearrange(out, 'b head c (h w) -> b (head c) h w', head=self.num_heads, h=h, w=w)

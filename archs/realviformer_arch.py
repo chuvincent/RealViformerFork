@@ -2,7 +2,16 @@ import torch
 from torch import nn as nn
 from torch.nn import functional as F
 
-from .arch_util import ResidualBlockNoBN, flow_warp, make_layer, LayerNorm, ChannelAttentionBlock
+from .arch_util import (
+    ResidualBlockNoBN,
+    flow_warp,
+    make_layer,
+    LayerNorm,
+    ChannelAttentionBlock,
+    stable_normalize,
+    stable_softmax,
+    stable_sigmoid,
+)
 from .spynet_arch import SpyNet
 from einops import rearrange
 import numbers
@@ -28,8 +37,9 @@ class BiasFree_LayerNorm(nn.Module):
         self.normalized_shape = normalized_shape
 
     def forward(self, x):
-        sigma = x.var(-1, keepdim=True, unbiased=False)
-        return x / torch.sqrt(sigma+1e-5) * self.weight
+        work = x.float()
+        sigma = work.var(-1, keepdim=True, unbiased=False)
+        return (work / torch.sqrt(sigma + 1e-5) * self.weight.float()).to(dtype=x.dtype)
 
 class WithBias_LayerNorm(nn.Module):
     def __init__(self, normalized_shape):
@@ -45,9 +55,11 @@ class WithBias_LayerNorm(nn.Module):
         self.normalized_shape = normalized_shape
 
     def forward(self, x):
-        mu = x.mean(-1, keepdim=True)
-        sigma = x.var(-1, keepdim=True, unbiased=False)
-        return (x - mu) / torch.sqrt(sigma+1e-5) * self.weight + self.bias
+        work = x.float()
+        mu = work.mean(-1, keepdim=True)
+        sigma = work.var(-1, keepdim=True, unbiased=False)
+        output = (work - mu) / torch.sqrt(sigma + 1e-5) * self.weight.float() + self.bias.float()
+        return output.to(dtype=x.dtype)
 
 
 class LayerNorm(nn.Module):
@@ -116,8 +128,8 @@ class Attention(nn.Module):
         v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
     
             
-        q = torch.nn.functional.normalize(q, dim=-1)
-        k = torch.nn.functional.normalize(k, dim=-1)
+        q = stable_normalize(q, dim=-1)
+        k = stable_normalize(k, dim=-1)
 
         attn = (q @ k.transpose(-2, -1)) * self.temperature # b, h, c, c
         
@@ -127,9 +139,9 @@ class Attention(nn.Module):
             dsc = torch.cat([self.max_dsc(mask_in.reshape(b_, h_*c_, c_)), self.avg_dsc(mask_in.reshape((b_, h_*c_, c_)))], dim=-1).reshape(b_, h_, c_, 2) # b,h,c,2
             mask = self.linear1(dsc) # b,h,c,1
             mask = self.linear2(F.gelu(mask).transpose(-2,-1)).transpose(-2,-1) # b, h, c, 1
-            mask = F.sigmoid(mask)
+            mask = stable_sigmoid(mask)
         
-        attn = attn.softmax(dim=-1)
+        attn = stable_softmax(attn, dim=-1)
         out = (attn @ v)
         
         if self.withmask:
@@ -339,4 +351,3 @@ class ConvResidualBlocks(nn.Module):
 
     def forward(self, fea):
         return self.main(fea)
-

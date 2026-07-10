@@ -1,0 +1,5 @@
+einops==0.8.2
+numpy==2.4.6
+opencv-python-headless==5.0.0.93
+torch==2.13.0
+torchvision==0.28.0

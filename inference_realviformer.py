@@ -10,6 +10,20 @@ from data_util import read_img_seq
 from img_util import tensor2img
 import torch.nn.functional as F
 
+
+def select_device(name):
+    if name == 'auto':
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if torch.backends.mps.is_available():
+            return torch.device('mps')
+        return torch.device('cpu')
+    if name == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA was requested but is unavailable')
+    if name == 'mps' and not torch.backends.mps.is_available():
+        raise RuntimeError('MPS was requested but is unavailable')
+    return torch.device(name)
+
 def inference(imgs, imgnames, model, save_path):
     with torch.no_grad():
         padded = False
@@ -58,9 +72,10 @@ def main():
     parser.add_argument('--input_path', type=str, default='datasets/REDS4/sharp_bicubic/000', help='input test image folder')
     parser.add_argument('--save_path', type=str, default='results/BasicVSR', help='save image path')
     parser.add_argument('--interval', type=int, default=100, help='interval size')
+    parser.add_argument('--device', choices=('auto', 'cuda', 'mps', 'cpu'), default='auto')
     args = parser.parse_args()
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = select_device(args.device)
 
     # set up model
     model = RealViformer(num_feat=48,
@@ -74,9 +89,11 @@ def main():
                             ch_compress=True,
                             squeeze_factor=[4, 4, 4],
                             masked=True)
-    model.load_state_dict(torch.load(args.model_path)['params'], strict=False)
+    checkpoint = torch.load(args.model_path, map_location='cpu', weights_only=True)
+    model.load_state_dict(checkpoint['params'], strict=False)
     model.eval()
     model = model.to(device)
+    print(f'Using device: {device}')
 
     os.makedirs(args.save_path, exist_ok=True)
 
@@ -126,4 +143,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
